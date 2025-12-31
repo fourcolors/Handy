@@ -23,8 +23,14 @@ interface UseSettingsReturn {
   refreshOutputDevices: () => Promise<void>;
 
   // Binding-specific actions
-  updateBinding: (id: string, binding: string) => Promise<void>;
-  resetBinding: (id: string) => Promise<void>;
+  addBinding: (id: string, binding: string) => Promise<boolean>;
+  removeBinding: (id: string, binding: string) => Promise<boolean>;
+  updateBinding: (
+    id: string,
+    oldBinding: string,
+    newBinding: string,
+  ) => Promise<boolean>;
+  resetBindings: (id: string) => Promise<void>;
 
   // Convenience getters
   getSetting: <K extends keyof Settings>(key: K) => Settings[K] | undefined;
@@ -66,8 +72,10 @@ export const useSettings = (): UseSettingsReturn => {
     refreshSettings: store.refreshSettings,
     refreshAudioDevices: store.refreshAudioDevices,
     refreshOutputDevices: store.refreshOutputDevices,
+    addBinding: store.addBinding,
+    removeBinding: store.removeBinding,
     updateBinding: store.updateBinding,
-    resetBinding: store.resetBinding,
+    resetBindings: store.resetBindings,
     getSetting: store.getSetting,
     setPostProcessProvider: store.setPostProcessProvider,
     updatePostProcessBaseUrl: store.updatePostProcessBaseUrl,

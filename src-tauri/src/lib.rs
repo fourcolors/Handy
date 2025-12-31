@@ -232,6 +232,10 @@ pub fn run() {
     let console_filter = build_console_filter();
 
     let specta_builder = Builder::<tauri::Wry>::new().commands(collect_commands![
+        shortcut::add_binding,
+        shortcut::remove_binding,
+        shortcut::update_binding,
+        shortcut::reset_bindings,
         shortcut::change_binding,
         shortcut::reset_binding,
         shortcut::change_ptt_setting,

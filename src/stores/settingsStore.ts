@@ -24,8 +24,14 @@ interface SettingsStore {
   refreshSettings: () => Promise<void>;
   refreshAudioDevices: () => Promise<void>;
   refreshOutputDevices: () => Promise<void>;
-  updateBinding: (id: string, binding: string) => Promise<void>;
-  resetBinding: (id: string) => Promise<void>;
+  addBinding: (id: string, binding: string) => Promise<boolean>;
+  removeBinding: (id: string, binding: string) => Promise<boolean>;
+  updateBinding: (
+    id: string,
+    oldBinding: string,
+    newBinding: string,
+  ) => Promise<boolean>;
+  resetBindings: (id: string) => Promise<void>;
   getSetting: <K extends keyof Settings>(key: K) => Settings[K] | undefined;
   isUpdatingKey: (key: string) => boolean;
   playTestSound: (soundType: "start" | "stop") => Promise<void>;
@@ -282,11 +288,11 @@ export const useSettingsStore = create<SettingsStore>()(
       }
     },
 
-    // Update a specific binding
-    updateBinding: async (id, binding) => {
-      const { settings, setUpdating } = get();
+    // Add a new binding to an action
+    addBinding: async (id, binding) => {
+      const { settings, setUpdating, refreshSettings } = get();
       const updateKey = `binding_${id}`;
-      const originalBinding = settings?.bindings?.[id]?.current_binding;
+      const originalBindings = settings?.bindings?.[id]?.current_bindings ?? [];
 
       setUpdating(updateKey, true);
 
@@ -300,19 +306,19 @@ export const useSettingsStore = create<SettingsStore>()(
                   ...state.settings.bindings,
                   [id]: {
                     ...state.settings.bindings[id]!,
-                    current_binding: binding,
+                    current_bindings: [...originalBindings, binding],
                   },
                 },
               }
             : null,
         }));
 
-        await commands.changeBinding(id, binding);
-      } catch (error) {
-        console.error(`Failed to update binding ${id}:`, error);
-
-        // Rollback on error
-        if (originalBinding && get().settings) {
+        const result = await commands.addBinding(id, binding);
+        if (result.status === "ok" && result.data.success) {
+          await refreshSettings();
+          return true;
+        } else {
+          // Rollback on error
           set((state) => ({
             settings: state.settings
               ? {
@@ -321,30 +327,203 @@ export const useSettingsStore = create<SettingsStore>()(
                     ...state.settings.bindings,
                     [id]: {
                       ...state.settings.bindings[id]!,
-                      current_binding: originalBinding,
+                      current_bindings: originalBindings,
                     },
                   },
                 }
               : null,
           }));
+          const error =
+            result.status === "error" ? result.error : result.data.error;
+          console.error(`Failed to add binding ${id}:`, error);
+          return false;
         }
+      } catch (error) {
+        console.error(`Failed to add binding ${id}:`, error);
+        // Rollback on error
+        set((state) => ({
+          settings: state.settings
+            ? {
+                ...state.settings,
+                bindings: {
+                  ...state.settings.bindings,
+                  [id]: {
+                    ...state.settings.bindings[id]!,
+                    current_bindings: originalBindings,
+                  },
+                },
+              }
+            : null,
+        }));
+        return false;
       } finally {
         setUpdating(updateKey, false);
       }
     },
 
-    // Reset a specific binding
-    resetBinding: async (id) => {
+    // Remove a binding from an action
+    removeBinding: async (id, binding) => {
+      const { settings, setUpdating, refreshSettings } = get();
+      const updateKey = `binding_${id}`;
+      const originalBindings = settings?.bindings?.[id]?.current_bindings ?? [];
+
+      setUpdating(updateKey, true);
+
+      try {
+        // Optimistic update
+        set((state) => ({
+          settings: state.settings
+            ? {
+                ...state.settings,
+                bindings: {
+                  ...state.settings.bindings,
+                  [id]: {
+                    ...state.settings.bindings[id]!,
+                    current_bindings: originalBindings.filter(
+                      (b) => b !== binding,
+                    ),
+                  },
+                },
+              }
+            : null,
+        }));
+
+        const result = await commands.removeBinding(id, binding);
+        if (result.status === "ok" && result.data.success) {
+          await refreshSettings();
+          return true;
+        } else {
+          // Rollback on error
+          set((state) => ({
+            settings: state.settings
+              ? {
+                  ...state.settings,
+                  bindings: {
+                    ...state.settings.bindings,
+                    [id]: {
+                      ...state.settings.bindings[id]!,
+                      current_bindings: originalBindings,
+                    },
+                  },
+                }
+              : null,
+          }));
+          const error =
+            result.status === "error" ? result.error : result.data.error;
+          console.error(`Failed to remove binding ${id}:`, error);
+          return false;
+        }
+      } catch (error) {
+        console.error(`Failed to remove binding ${id}:`, error);
+        // Rollback on error
+        set((state) => ({
+          settings: state.settings
+            ? {
+                ...state.settings,
+                bindings: {
+                  ...state.settings.bindings,
+                  [id]: {
+                    ...state.settings.bindings[id]!,
+                    current_bindings: originalBindings,
+                  },
+                },
+              }
+            : null,
+        }));
+        return false;
+      } finally {
+        setUpdating(updateKey, false);
+      }
+    },
+
+    // Update a specific binding (replace old with new)
+    updateBinding: async (id, oldBinding, newBinding) => {
+      const { settings, setUpdating, refreshSettings } = get();
+      const updateKey = `binding_${id}`;
+      const originalBindings = settings?.bindings?.[id]?.current_bindings ?? [];
+
+      setUpdating(updateKey, true);
+
+      try {
+        // Optimistic update
+        const updatedBindings = originalBindings.map((b) =>
+          b === oldBinding ? newBinding : b,
+        );
+        set((state) => ({
+          settings: state.settings
+            ? {
+                ...state.settings,
+                bindings: {
+                  ...state.settings.bindings,
+                  [id]: {
+                    ...state.settings.bindings[id]!,
+                    current_bindings: updatedBindings,
+                  },
+                },
+              }
+            : null,
+        }));
+
+        const result = await commands.updateBinding(id, oldBinding, newBinding);
+        if (result.status === "ok" && result.data.success) {
+          await refreshSettings();
+          return true;
+        } else {
+          // Rollback on error
+          set((state) => ({
+            settings: state.settings
+              ? {
+                  ...state.settings,
+                  bindings: {
+                    ...state.settings.bindings,
+                    [id]: {
+                      ...state.settings.bindings[id]!,
+                      current_bindings: originalBindings,
+                    },
+                  },
+                }
+              : null,
+          }));
+          const error =
+            result.status === "error" ? result.error : result.data.error;
+          console.error(`Failed to update binding ${id}:`, error);
+          return false;
+        }
+      } catch (error) {
+        console.error(`Failed to update binding ${id}:`, error);
+        // Rollback on error
+        set((state) => ({
+          settings: state.settings
+            ? {
+                ...state.settings,
+                bindings: {
+                  ...state.settings.bindings,
+                  [id]: {
+                    ...state.settings.bindings[id]!,
+                    current_bindings: originalBindings,
+                  },
+                },
+              }
+            : null,
+        }));
+        return false;
+      } finally {
+        setUpdating(updateKey, false);
+      }
+    },
+
+    // Reset all bindings for an action to defaults
+    resetBindings: async (id) => {
       const { setUpdating, refreshSettings } = get();
       const updateKey = `binding_${id}`;
 
       setUpdating(updateKey, true);
 
       try {
-        await commands.resetBinding(id);
+        await commands.resetBindings(id);
         await refreshSettings();
       } catch (error) {
-        console.error(`Failed to reset binding ${id}:`, error);
+        console.error(`Failed to reset bindings ${id}:`, error);
       } finally {
         setUpdating(updateKey, false);
       }

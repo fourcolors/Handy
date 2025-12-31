@@ -12,6 +12,7 @@ import { SettingContainer } from "../ui/SettingContainer";
 import { useSettings } from "../../hooks/useSettings";
 import { commands } from "@/bindings";
 import { toast } from "sonner";
+import { Plus, X } from "lucide-react";
 
 interface HandyShortcutProps {
   descriptionMode?: "inline" | "tooltip";
@@ -20,6 +21,11 @@ interface HandyShortcutProps {
   disabled?: boolean;
 }
 
+type EditingState = {
+  bindingIndex: number | "new";
+  originalBinding: string;
+} | null;
+
 export const HandyShortcut: React.FC<HandyShortcutProps> = ({
   descriptionMode = "tooltip",
   grouped = false,
@@ -27,16 +33,20 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
   disabled = false,
 }) => {
   const { t } = useTranslation();
-  const { getSetting, updateBinding, resetBinding, isUpdating, isLoading } =
-    useSettings();
+  const {
+    getSetting,
+    addBinding,
+    removeBinding,
+    updateBinding,
+    resetBindings,
+    isUpdating,
+    isLoading,
+  } = useSettings();
   const [keyPressed, setKeyPressed] = useState<string[]>([]);
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
-  const [editingShortcutId, setEditingShortcutId] = useState<string | null>(
-    null,
-  );
-  const [originalBinding, setOriginalBinding] = useState<string>("");
+  const [editingState, setEditingState] = useState<EditingState>(null);
   const [osType, setOsType] = useState<OSType>("unknown");
-  const shortcutRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   const bindings = getSetting("bindings") || {};
 
@@ -73,7 +83,7 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
 
   useEffect(() => {
     // Only add event listeners when we're in editing mode
-    if (editingShortcutId === null) return;
+    if (editingState === null) return;
 
     let cleanup = false;
 
@@ -82,24 +92,11 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       if (cleanup) return;
       if (e.repeat) return; // ignore auto-repeat
       if (e.key === "Escape") {
-        // Cancel recording and restore original binding
-        if (editingShortcutId && originalBinding) {
-          try {
-            await updateBinding(editingShortcutId, originalBinding);
-            await commands
-              .resumeBinding(editingShortcutId)
-              .catch(console.error);
-          } catch (error) {
-            console.error("Failed to restore original binding:", error);
-            toast.error(t("settings.general.shortcut.errors.restore"));
-          }
-        } else if (editingShortcutId) {
-          await commands.resumeBinding(editingShortcutId).catch(console.error);
-        }
-        setEditingShortcutId(null);
+        // Cancel recording
+        await commands.resumeBinding(shortcutId).catch(console.error);
+        setEditingState(null);
         setKeyPressed([]);
         setRecordedKeys([]);
-        setOriginalBinding("");
         return;
       }
       e.preventDefault();
@@ -134,67 +131,55 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
         // Create the shortcut string from all recorded keys
         const newShortcut = recordedKeys.join("+");
 
-        if (editingShortcutId && bindings[editingShortcutId]) {
-          try {
-            await updateBinding(editingShortcutId, newShortcut);
-            // Re-register the shortcut now that recording is finished
-            await commands
-              .resumeBinding(editingShortcutId)
-              .catch(console.error);
-          } catch (error) {
-            console.error("Failed to change binding:", error);
-            toast.error(
-              t("settings.general.shortcut.errors.set", {
-                error: String(error),
-              }),
-            );
+        try {
+          let success = false;
 
-            // Reset to original binding on error
-            if (originalBinding) {
-              try {
-                await updateBinding(editingShortcutId, originalBinding);
-                await commands
-                  .resumeBinding(editingShortcutId)
-                  .catch(console.error);
-              } catch (resetError) {
-                console.error("Failed to reset binding:", resetError);
-                toast.error(t("settings.general.shortcut.errors.reset"));
-              }
+          if (editingState.bindingIndex === "new") {
+            // Adding a new binding
+            success = await addBinding(shortcutId, newShortcut);
+            if (!success) {
+              toast.error(t("settings.general.shortcut.errors.add"));
+            }
+          } else {
+            // Updating an existing binding
+            const oldBinding = editingState.originalBinding;
+            success = await updateBinding(shortcutId, oldBinding, newShortcut);
+            if (!success) {
+              toast.error(t("settings.general.shortcut.errors.set"));
             }
           }
 
-          // Exit editing mode and reset states
-          setEditingShortcutId(null);
-          setKeyPressed([]);
-          setRecordedKeys([]);
-          setOriginalBinding("");
+          // Re-register shortcuts
+          await commands.resumeBinding(shortcutId).catch(console.error);
+        } catch (error) {
+          console.error("Failed to change binding:", error);
+          toast.error(
+            t("settings.general.shortcut.errors.set", {
+              error: String(error),
+            }),
+          );
+          await commands.resumeBinding(shortcutId).catch(console.error);
         }
+
+        // Exit editing mode and reset states
+        setEditingState(null);
+        setKeyPressed([]);
+        setRecordedKeys([]);
       }
     };
 
     // Add click outside handler
     const handleClickOutside = async (e: MouseEvent) => {
       if (cleanup) return;
-      const activeElement = shortcutRefs.current.get(editingShortcutId);
-      if (activeElement && !activeElement.contains(e.target as Node)) {
-        // Cancel shortcut recording and restore original binding
-        if (editingShortcutId && originalBinding) {
-          try {
-            await updateBinding(editingShortcutId, originalBinding);
-            await commands
-              .resumeBinding(editingShortcutId)
-              .catch(console.error);
-          } catch (error) {
-            console.error("Failed to restore original binding:", error);
-            toast.error(t("settings.general.shortcut.errors.restore"));
-          }
-        } else if (editingShortcutId) {
-          commands.resumeBinding(editingShortcutId).catch(console.error);
-        }
-        setEditingShortcutId(null);
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        // Cancel shortcut recording
+        await commands.resumeBinding(shortcutId).catch(console.error);
+        setEditingState(null);
         setKeyPressed([]);
         setRecordedKeys([]);
-        setOriginalBinding("");
       }
     };
 
@@ -211,25 +196,50 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
   }, [
     keyPressed,
     recordedKeys,
-    editingShortcutId,
-    bindings,
-    originalBinding,
+    editingState,
+    shortcutId,
+    addBinding,
     updateBinding,
     osType,
+    t,
   ]);
 
-  // Start recording a new shortcut
-  const startRecording = async (id: string) => {
-    if (editingShortcutId === id) return; // Already editing this shortcut
+  // Start recording a new shortcut (editing existing)
+  const startEditingBinding = async (index: number, currentBinding: string) => {
+    if (editingState !== null) return; // Already editing
 
     // Suspend current binding to avoid firing while recording
-    await commands.suspendBinding(id).catch(console.error);
+    await commands.suspendBinding(shortcutId).catch(console.error);
 
-    // Store the original binding to restore if canceled
-    setOriginalBinding(bindings[id]?.current_binding || "");
-    setEditingShortcutId(id);
+    setEditingState({
+      bindingIndex: index,
+      originalBinding: currentBinding,
+    });
     setKeyPressed([]);
     setRecordedKeys([]);
+  };
+
+  // Start recording a new binding
+  const startAddingBinding = async () => {
+    if (editingState !== null) return; // Already editing
+
+    // Suspend current bindings to avoid firing while recording
+    await commands.suspendBinding(shortcutId).catch(console.error);
+
+    setEditingState({
+      bindingIndex: "new",
+      originalBinding: "",
+    });
+    setKeyPressed([]);
+    setRecordedKeys([]);
+  };
+
+  // Remove a binding
+  const handleRemoveBinding = async (bindingToRemove: string) => {
+    const success = await removeBinding(shortcutId, bindingToRemove);
+    if (!success) {
+      toast.error(t("settings.general.shortcut.errors.remove"));
+    }
   };
 
   // Format the current shortcut keys being recorded
@@ -239,11 +249,6 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
 
     // Use the same formatting as the display to ensure consistency
     return formatKeyCombination(recordedKeys.join("+"), osType);
-  };
-
-  // Store references to shortcut elements
-  const setShortcutRef = (id: string, ref: HTMLDivElement | null) => {
-    shortcutRefs.current.set(id, ref);
   };
 
   // If still loading, show loading state
@@ -304,6 +309,9 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
     binding.description,
   );
 
+  const currentBindings = binding.current_bindings || [];
+  const canRemove = currentBindings.length > 1;
+
   return (
     <SettingContainer
       title={translatedName}
@@ -313,24 +321,59 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       disabled={disabled}
       layout="horizontal"
     >
-      <div className="flex items-center space-x-1">
-        {editingShortcutId === shortcutId ? (
-          <div
-            ref={(ref) => setShortcutRef(shortcutId, ref)}
-            className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/30 rounded min-w-[120px] text-center"
-          >
+      <div ref={containerRef} className="flex items-center flex-wrap gap-1">
+        {/* Render each binding as a chip */}
+        {currentBindings.map((currentBinding, index) => (
+          <div key={`${shortcutId}-${index}`} className="flex items-center">
+            {editingState?.bindingIndex === index ? (
+              // Editing this binding
+              <div className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/30 rounded min-w-[80px] text-center">
+                {formatCurrentKeys()}
+              </div>
+            ) : (
+              // Display binding chip
+              <div className="flex items-center bg-mid-gray/10 border border-mid-gray/80 rounded overflow-hidden">
+                <div
+                  className="px-2 py-1 text-sm font-semibold hover:bg-logo-primary/10 cursor-pointer"
+                  onClick={() => startEditingBinding(index, currentBinding)}
+                  title={t("settings.general.shortcut.clickToEdit")}
+                >
+                  {formatKeyCombination(currentBinding, osType)}
+                </div>
+                {canRemove && (
+                  <button
+                    className="px-1 py-1 hover:bg-red-500/20 hover:text-red-500 transition-colors"
+                    onClick={() => handleRemoveBinding(currentBinding)}
+                    title={t("settings.general.shortcut.removeBinding")}
+                    disabled={isUpdating(`binding_${shortcutId}`)}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {/* Add new binding button or recording state */}
+        {editingState?.bindingIndex === "new" ? (
+          <div className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/30 rounded min-w-[80px] text-center">
             {formatCurrentKeys()}
           </div>
         ) : (
-          <div
-            className="px-2 py-1 text-sm font-semibold bg-mid-gray/10 border border-mid-gray/80 hover:bg-logo-primary/10 rounded cursor-pointer hover:border-logo-primary"
-            onClick={() => startRecording(shortcutId)}
+          <button
+            className="p-1 rounded border border-mid-gray/50 hover:border-logo-primary hover:bg-logo-primary/10 transition-colors"
+            onClick={startAddingBinding}
+            title={t("settings.general.shortcut.addBinding")}
+            disabled={disabled || isUpdating(`binding_${shortcutId}`)}
           >
-            {formatKeyCombination(binding.current_binding, osType)}
-          </div>
+            <Plus size={16} />
+          </button>
         )}
+
+        {/* Reset button */}
         <ResetButton
-          onClick={() => resetBinding(shortcutId)}
+          onClick={() => resetBindings(shortcutId)}
           disabled={isUpdating(`binding_${shortcutId}`)}
         />
       </div>

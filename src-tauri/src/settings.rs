@@ -76,13 +76,51 @@ impl From<LogLevel> for tauri_plugin_log::LogLevel {
     }
 }
 
+/// Custom deserializer that handles both old single-binding format (String)
+/// and new multiple-bindings format (Vec<String>) for migration.
+fn deserialize_bindings_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BindingsVisitor;
+
+    impl<'de> Visitor<'de> for BindingsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a string or array of strings")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<String>, E> {
+            // Old format: single string -> convert to vec with one element
+            Ok(vec![value.to_string()])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            // New format: array of strings
+            let mut bindings = Vec::new();
+            while let Some(value) = seq.next_element::<String>()? {
+                bindings.push(value);
+            }
+            Ok(bindings)
+        }
+    }
+
+    deserializer.deserialize_any(BindingsVisitor)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
 pub struct ShortcutBinding {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub default_binding: String,
-    pub current_binding: String,
+    #[serde(deserialize_with = "deserialize_bindings_vec")]
+    pub default_bindings: Vec<String>,
+    #[serde(deserialize_with = "deserialize_bindings_vec")]
+    pub current_bindings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
@@ -508,8 +546,8 @@ pub fn get_default_settings() -> AppSettings {
             id: "transcribe".to_string(),
             name: "Transcribe".to_string(),
             description: "Converts your speech into text.".to_string(),
-            default_binding: default_shortcut.to_string(),
-            current_binding: default_shortcut.to_string(),
+            default_bindings: vec![default_shortcut.to_string()],
+            current_bindings: vec![default_shortcut.to_string()],
         },
     );
     bindings.insert(
@@ -518,8 +556,8 @@ pub fn get_default_settings() -> AppSettings {
             id: "cancel".to_string(),
             name: "Cancel".to_string(),
             description: "Cancels the current recording.".to_string(),
-            default_binding: "escape".to_string(),
-            current_binding: "escape".to_string(),
+            default_bindings: vec!["escape".to_string()],
+            current_bindings: vec!["escape".to_string()],
         },
     );
 

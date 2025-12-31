@@ -44,9 +44,115 @@ pub struct BindingResponse {
     error: Option<String>,
 }
 
+/// Check if a binding string conflicts with any existing bindings from other actions.
+/// Returns the conflicting action's id and name if found.
+fn check_binding_conflict(
+    app: &AppHandle,
+    target_id: &str,
+    binding_str: &str,
+) -> Option<(String, String)> {
+    let settings = settings::get_settings(app);
+
+    for (id, shortcut_binding) in &settings.bindings {
+        if id == target_id {
+            continue; // Skip self
+        }
+        if shortcut_binding
+            .current_bindings
+            .contains(&binding_str.to_string())
+        {
+            return Some((id.clone(), shortcut_binding.name.clone()));
+        }
+    }
+
+    None
+}
+
+/// Add a new binding to an action.
 #[tauri::command]
 #[specta::specta]
-pub fn change_binding(
+pub fn add_binding(app: AppHandle, id: String, binding: String) -> Result<BindingResponse, String> {
+    let mut settings = settings::get_settings(&app);
+
+    // Get the binding to modify
+    let binding_to_modify = match settings.bindings.get(&id) {
+        Some(b) => b.clone(),
+        None => {
+            let error_msg = format!("Binding with id '{}' not found", id);
+            warn!("add_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    };
+
+    // Validate the new shortcut
+    if let Err(e) = validate_shortcut_string(&binding) {
+        warn!("add_binding validation error: {}", e);
+        return Err(e);
+    }
+
+    // Check for conflicts with other actions
+    if let Some((conflict_id, conflict_name)) = check_binding_conflict(&app, &id, &binding) {
+        let error_msg = format!(
+            "Shortcut '{}' is already used by '{}'",
+            binding, conflict_name
+        );
+        warn!(
+            "add_binding conflict: {} (action id: {})",
+            error_msg, conflict_id
+        );
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Check if binding already exists in this action
+    if binding_to_modify.current_bindings.contains(&binding) {
+        let error_msg = format!("Binding '{}' already exists for this action", binding);
+        warn!("add_binding duplicate: {}", error_msg);
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Register the new binding (only for non-cancel, cancel is dynamic)
+    if id != "cancel" {
+        if let Err(e) = register_single_shortcut(&app, &id, &binding) {
+            let error_msg = format!("Failed to register shortcut: {}", e);
+            error!("add_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    }
+
+    // Update the binding in settings
+    let mut updated_binding = binding_to_modify;
+    updated_binding.current_bindings.push(binding);
+    settings.bindings.insert(id, updated_binding.clone());
+    settings::write_settings(&app, settings);
+
+    Ok(BindingResponse {
+        success: true,
+        binding: Some(updated_binding),
+        error: None,
+    })
+}
+
+/// Remove a binding from an action.
+/// Fails if it's the last binding (must have at least one).
+#[tauri::command]
+#[specta::specta]
+pub fn remove_binding(
     app: AppHandle,
     id: String,
     binding: String,
@@ -55,7 +161,229 @@ pub fn change_binding(
 
     // Get the binding to modify
     let binding_to_modify = match settings.bindings.get(&id) {
-        Some(binding) => binding.clone(),
+        Some(b) => b.clone(),
+        None => {
+            let error_msg = format!("Binding with id '{}' not found", id);
+            warn!("remove_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    };
+
+    // Check if this is the last binding
+    if binding_to_modify.current_bindings.len() <= 1 {
+        let error_msg =
+            "Cannot remove the last binding. Each action must have at least one binding."
+                .to_string();
+        warn!("remove_binding error: {}", error_msg);
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Check if binding exists
+    if !binding_to_modify.current_bindings.contains(&binding) {
+        let error_msg = format!("Binding '{}' not found for this action", binding);
+        warn!("remove_binding error: {}", error_msg);
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Unregister the binding (only for non-cancel, cancel is dynamic)
+    if id != "cancel" {
+        if let Err(e) = unregister_single_shortcut(&app, &binding) {
+            let error_msg = format!("Failed to unregister shortcut: {}", e);
+            error!("remove_binding error: {}", error_msg);
+            // Continue anyway - the binding might not be registered
+        }
+    }
+
+    // Update settings
+    let mut updated_binding = binding_to_modify;
+    updated_binding.current_bindings.retain(|b| b != &binding);
+    settings.bindings.insert(id, updated_binding.clone());
+    settings::write_settings(&app, settings);
+
+    Ok(BindingResponse {
+        success: true,
+        binding: Some(updated_binding),
+        error: None,
+    })
+}
+
+/// Update an existing binding (replace old with new).
+#[tauri::command]
+#[specta::specta]
+pub fn update_binding(
+    app: AppHandle,
+    id: String,
+    old_binding: String,
+    new_binding: String,
+) -> Result<BindingResponse, String> {
+    let mut settings = settings::get_settings(&app);
+
+    // Get the binding to modify
+    let binding_to_modify = match settings.bindings.get(&id) {
+        Some(b) => b.clone(),
+        None => {
+            let error_msg = format!("Binding with id '{}' not found", id);
+            warn!("update_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    };
+
+    // Check if old binding exists
+    if !binding_to_modify.current_bindings.contains(&old_binding) {
+        let error_msg = format!("Binding '{}' not found for this action", old_binding);
+        warn!("update_binding error: {}", error_msg);
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Validate the new shortcut
+    if let Err(e) = validate_shortcut_string(&new_binding) {
+        warn!("update_binding validation error: {}", e);
+        return Err(e);
+    }
+
+    // Check for conflicts with other actions
+    if let Some((conflict_id, conflict_name)) = check_binding_conflict(&app, &id, &new_binding) {
+        let error_msg = format!(
+            "Shortcut '{}' is already used by '{}'",
+            new_binding, conflict_name
+        );
+        warn!(
+            "update_binding conflict: {} (action id: {})",
+            error_msg, conflict_id
+        );
+        return Ok(BindingResponse {
+            success: false,
+            binding: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // For non-cancel bindings, update the registration
+    if id != "cancel" {
+        // Unregister old
+        if let Err(e) = unregister_single_shortcut(&app, &old_binding) {
+            error!("update_binding: failed to unregister old shortcut: {}", e);
+            // Continue anyway
+        }
+
+        // Register new
+        if let Err(e) = register_single_shortcut(&app, &id, &new_binding) {
+            // Try to re-register the old one
+            let _ = register_single_shortcut(&app, &id, &old_binding);
+            let error_msg = format!("Failed to register new shortcut: {}", e);
+            error!("update_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    }
+
+    // Update settings
+    let mut updated_binding = binding_to_modify;
+    if let Some(pos) = updated_binding
+        .current_bindings
+        .iter()
+        .position(|b| b == &old_binding)
+    {
+        updated_binding.current_bindings[pos] = new_binding;
+    }
+    settings.bindings.insert(id, updated_binding.clone());
+    settings::write_settings(&app, settings);
+
+    Ok(BindingResponse {
+        success: true,
+        binding: Some(updated_binding),
+        error: None,
+    })
+}
+
+/// Reset all bindings for an action to defaults.
+#[tauri::command]
+#[specta::specta]
+pub fn reset_bindings(app: AppHandle, id: String) -> Result<BindingResponse, String> {
+    let mut settings = settings::get_settings(&app);
+
+    // Get current binding
+    let binding_to_modify = match settings.bindings.get(&id) {
+        Some(b) => b.clone(),
+        None => {
+            let error_msg = format!("Binding with id '{}' not found", id);
+            warn!("reset_bindings error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
+    };
+
+    // For non-cancel bindings, update registrations
+    if id != "cancel" {
+        // Unregister all current bindings
+        for shortcut_str in &binding_to_modify.current_bindings {
+            let _ = unregister_single_shortcut(&app, shortcut_str);
+        }
+
+        // Register all default bindings
+        for shortcut_str in &binding_to_modify.default_bindings {
+            if let Err(e) = register_single_shortcut(&app, &id, shortcut_str) {
+                error!(
+                    "reset_bindings: failed to register default '{}': {}",
+                    shortcut_str, e
+                );
+            }
+        }
+    }
+
+    // Update settings
+    let mut updated_binding = binding_to_modify;
+    updated_binding.current_bindings = updated_binding.default_bindings.clone();
+    settings.bindings.insert(id, updated_binding.clone());
+    settings::write_settings(&app, settings);
+
+    Ok(BindingResponse {
+        success: true,
+        binding: Some(updated_binding),
+        error: None,
+    })
+}
+
+/// Legacy command for backward compatibility - updates the first binding.
+/// Prefer using update_binding for new code.
+#[tauri::command]
+#[specta::specta]
+pub fn change_binding(
+    app: AppHandle,
+    id: String,
+    binding: String,
+) -> Result<BindingResponse, String> {
+    let settings = settings::get_settings(&app);
+
+    // Get the current binding
+    let binding_to_modify = match settings.bindings.get(&id) {
+        Some(b) => b.clone(),
         None => {
             let error_msg = format!("Binding with id '{}' not found", id);
             warn!("change_binding error: {}", error_msg);
@@ -66,68 +394,23 @@ pub fn change_binding(
             });
         }
     };
-    // If this is the cancel binding, just update the settings and return
-    // It's managed dynamically, so we don't register/unregister here
-    if id == "cancel" {
-        if let Some(mut b) = settings.bindings.get(&id).cloned() {
-            b.current_binding = binding;
-            settings.bindings.insert(id.clone(), b.clone());
-            settings::write_settings(&app, settings);
-            return Ok(BindingResponse {
-                success: true,
-                binding: Some(b.clone()),
-                error: None,
-            });
-        }
-    }
 
-    // Unregister the existing binding
-    if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
-        let error_msg = format!("Failed to unregister shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-    }
+    // Get the first current binding to replace
+    let old_binding = binding_to_modify
+        .current_bindings
+        .first()
+        .cloned()
+        .unwrap_or_default();
 
-    // Validate the new shortcut before we touch the current registration
-    if let Err(e) = validate_shortcut_string(&binding) {
-        warn!("change_binding validation error: {}", e);
-        return Err(e);
-    }
-
-    // Create an updated binding
-    let mut updated_binding = binding_to_modify;
-    updated_binding.current_binding = binding;
-
-    // Register the new binding
-    if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
-        let error_msg = format!("Failed to register shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-        return Ok(BindingResponse {
-            success: false,
-            binding: None,
-            error: Some(error_msg),
-        });
-    }
-
-    // Update the binding in the settings
-    settings.bindings.insert(id, updated_binding.clone());
-
-    // Save the settings
-    settings::write_settings(&app, settings);
-
-    // Return the updated binding
-    Ok(BindingResponse {
-        success: true,
-        binding: Some(updated_binding),
-        error: None,
-    })
+    // Use update_binding to do the actual work
+    update_binding(app, id, old_binding, binding)
 }
 
+/// Legacy command for backward compatibility.
 #[tauri::command]
 #[specta::specta]
 pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
-    let binding = settings::get_stored_binding(&app, &id);
-
-    return change_binding(app, id, binding.default_binding);
+    reset_bindings(app, id)
 }
 
 #[tauri::command]
@@ -710,38 +993,41 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
     }
 }
 
-pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+/// Register a single shortcut string for a given binding ID.
+/// This is the low-level function that registers one shortcut.
+fn register_single_shortcut(
+    app: &AppHandle,
+    binding_id: &str,
+    shortcut_str: &str,
+) -> Result<(), String> {
     // Validate human-level rules first
-    if let Err(e) = validate_shortcut_string(&binding.current_binding) {
+    if let Err(e) = validate_shortcut_string(shortcut_str) {
         warn!(
-            "_register_shortcut validation error for binding '{}': {}",
-            binding.current_binding, e
+            "register_single_shortcut validation error for binding '{}': {}",
+            shortcut_str, e
         );
         return Err(e);
     }
 
     // Parse shortcut and return error if it fails
-    let shortcut = match binding.current_binding.parse::<Shortcut>() {
+    let shortcut = match shortcut_str.parse::<Shortcut>() {
         Ok(s) => s,
         Err(e) => {
-            let error_msg = format!(
-                "Failed to parse shortcut '{}': {}",
-                binding.current_binding, e
-            );
-            error!("_register_shortcut parse error: {}", error_msg);
+            let error_msg = format!("Failed to parse shortcut '{}': {}", shortcut_str, e);
+            error!("register_single_shortcut parse error: {}", error_msg);
             return Err(error_msg);
         }
     };
 
     // Prevent duplicate registrations that would silently shadow one another
     if app.global_shortcut().is_registered(shortcut) {
-        let error_msg = format!("Shortcut '{}' is already in use", binding.current_binding);
-        warn!("_register_shortcut duplicate error: {}", error_msg);
+        let error_msg = format!("Shortcut '{}' is already in use", shortcut_str);
+        warn!("register_single_shortcut duplicate error: {}", error_msg);
         return Err(error_msg);
     }
 
-    // Clone binding.id for use in the closure
-    let binding_id_for_closure = binding.id.clone();
+    // Clone binding_id for use in the closure
+    let binding_id_for_closure = binding_id.to_string();
 
     app.global_shortcut()
         .on_shortcut(shortcut, move |ah, scut, event| {
@@ -801,35 +1087,179 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
             }
         })
         .map_err(|e| {
-            let error_msg = format!("Couldn't register shortcut '{}': {}", binding.current_binding, e);
-            error!("_register_shortcut registration error: {}", error_msg);
+            let error_msg = format!("Couldn't register shortcut '{}': {}", shortcut_str, e);
+            error!("register_single_shortcut registration error: {}", error_msg);
             error_msg
         })?;
 
     Ok(())
 }
 
-pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    let shortcut = match binding.current_binding.parse::<Shortcut>() {
+/// Unregister a single shortcut string.
+fn unregister_single_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
+    let shortcut = match shortcut_str.parse::<Shortcut>() {
         Ok(s) => s,
         Err(e) => {
             let error_msg = format!(
                 "Failed to parse shortcut '{}' for unregistration: {}",
-                binding.current_binding, e
+                shortcut_str, e
             );
-            error!("_unregister_shortcut parse error: {}", error_msg);
+            error!("unregister_single_shortcut parse error: {}", error_msg);
             return Err(error_msg);
         }
     };
 
     app.global_shortcut().unregister(shortcut).map_err(|e| {
-        let error_msg = format!(
-            "Failed to unregister shortcut '{}': {}",
-            binding.current_binding, e
-        );
-        error!("_unregister_shortcut error: {}", error_msg);
+        let error_msg = format!("Failed to unregister shortcut '{}': {}", shortcut_str, e);
+        error!("unregister_single_shortcut error: {}", error_msg);
         error_msg
     })?;
 
     Ok(())
+}
+
+/// Register all shortcuts for a binding (supports multiple bindings per action).
+pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    let mut registered: Vec<String> = Vec::new();
+
+    for shortcut_str in &binding.current_bindings {
+        if let Err(e) = register_single_shortcut(app, &binding.id, shortcut_str) {
+            // Rollback: unregister any shortcuts we successfully registered
+            for registered_shortcut in &registered {
+                let _ = unregister_single_shortcut(app, registered_shortcut);
+            }
+            return Err(e);
+        }
+        registered.push(shortcut_str.clone());
+    }
+
+    Ok(())
+}
+
+/// Unregister all shortcuts for a binding.
+pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    let mut last_error: Option<String> = None;
+
+    for shortcut_str in &binding.current_bindings {
+        if let Err(e) = unregister_single_shortcut(app, shortcut_str) {
+            // Continue trying to unregister others, but remember the error
+            last_error = Some(e);
+        }
+    }
+
+    if let Some(e) = last_error {
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_shortcut_string_valid() {
+        // Single non-modifier key
+        assert!(validate_shortcut_string("f5").is_ok());
+        assert!(validate_shortcut_string("space").is_ok());
+        assert!(validate_shortcut_string("a").is_ok());
+
+        // Modifier + non-modifier key
+        assert!(validate_shortcut_string("ctrl+a").is_ok());
+        assert!(validate_shortcut_string("option+space").is_ok());
+        assert!(validate_shortcut_string("ctrl+shift+f5").is_ok());
+        assert!(validate_shortcut_string("cmd+shift+p").is_ok());
+    }
+
+    #[test]
+    fn test_validate_shortcut_string_invalid() {
+        // Single modifier key - invalid
+        assert!(validate_shortcut_string("ctrl").is_err());
+        assert!(validate_shortcut_string("shift").is_err());
+        assert!(validate_shortcut_string("alt").is_err());
+        assert!(validate_shortcut_string("option").is_err());
+        assert!(validate_shortcut_string("command").is_err());
+
+        // Multiple modifiers only - invalid
+        assert!(validate_shortcut_string("ctrl+shift").is_err());
+        assert!(validate_shortcut_string("ctrl+alt+shift").is_err());
+        assert!(validate_shortcut_string("cmd+option").is_err());
+    }
+
+    #[test]
+    fn test_shortcut_binding_default_bindings_is_vec() {
+        let binding = ShortcutBinding {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            description: "Test binding".to_string(),
+            default_bindings: vec!["ctrl+a".to_string(), "f5".to_string()],
+            current_bindings: vec!["ctrl+a".to_string()],
+        };
+
+        assert_eq!(binding.default_bindings.len(), 2);
+        assert_eq!(binding.current_bindings.len(), 1);
+        assert!(binding.current_bindings.contains(&"ctrl+a".to_string()));
+    }
+
+    #[test]
+    fn test_shortcut_binding_serialization() {
+        let binding = ShortcutBinding {
+            id: "transcribe".to_string(),
+            name: "Transcribe".to_string(),
+            description: "Start transcription".to_string(),
+            default_bindings: vec!["option+space".to_string()],
+            current_bindings: vec!["option+space".to_string(), "f13".to_string()],
+        };
+
+        // Test serialization
+        let json = serde_json::to_string(&binding).unwrap();
+        assert!(json.contains("\"current_bindings\""));
+        assert!(json.contains("\"option+space\""));
+        assert!(json.contains("\"f13\""));
+
+        // Test deserialization
+        let deserialized: ShortcutBinding = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.current_bindings.len(), 2);
+        assert_eq!(deserialized.current_bindings[0], "option+space");
+        assert_eq!(deserialized.current_bindings[1], "f13");
+    }
+
+    #[test]
+    fn test_shortcut_binding_migration_from_old_format() {
+        // Simulate old format with single string
+        let old_json = r#"{
+            "id": "transcribe",
+            "name": "Transcribe",
+            "description": "Start transcription",
+            "default_bindings": "option+space",
+            "current_bindings": "ctrl+a"
+        }"#;
+
+        let binding: ShortcutBinding = serde_json::from_str(old_json).unwrap();
+
+        // Should migrate single string to vec with one element
+        assert_eq!(binding.default_bindings.len(), 1);
+        assert_eq!(binding.default_bindings[0], "option+space");
+        assert_eq!(binding.current_bindings.len(), 1);
+        assert_eq!(binding.current_bindings[0], "ctrl+a");
+    }
+
+    #[test]
+    fn test_shortcut_binding_new_format() {
+        // New format with array
+        let new_json = r#"{
+            "id": "transcribe",
+            "name": "Transcribe",
+            "description": "Start transcription",
+            "default_bindings": ["option+space"],
+            "current_bindings": ["option+space", "f13"]
+        }"#;
+
+        let binding: ShortcutBinding = serde_json::from_str(new_json).unwrap();
+
+        assert_eq!(binding.current_bindings.len(), 2);
+        assert_eq!(binding.current_bindings[0], "option+space");
+        assert_eq!(binding.current_bindings[1], "f13");
+    }
 }
